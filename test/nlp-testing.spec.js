@@ -569,4 +569,132 @@ describe('NLP Testing Mode', function () {
       }
     })
   })
+
+  describe('Shared OAuth token (BOT-16230)', function () {
+    const nlpCaps = {
+      [Capabilities.SPRINKL_MODE]: 'NLP_TESTING',
+      [Capabilities.SPRINKL_SA_ACCOUNT_ID]: '300289798',
+      [Capabilities.SPRINKL_SA_CLIENT_ID]: 'client-id',
+      [Capabilities.SPRINKL_SA_CLIENT_SECRET]: 'client-secret',
+      [Capabilities.SPRINKL_SA_ENVIRONMENT]: 'prod3',
+      [Capabilities.SPRINKL_SA_SENDER_PROFILE]: { id: 'sender-1' },
+      [Capabilities.SPRINKL_SA_RECEIVER_PROFILE]: { id: 'receiver-1' }
+    }
+
+    const createNlpConnector = () => {
+      const connector = new BotiumConnectorSprinkl({
+        queueBotSays: () => {},
+        caps: nlpCaps
+      })
+      connector.saAccountId = '300289798'
+      connector.saEnvironment = 'prod3'
+      return connector
+    }
+
+    beforeEach(function () {
+      BotiumConnectorSprinkl._resetSATokenCache()
+    })
+
+    afterEach(function () {
+      BotiumConnectorSprinkl._resetSATokenCache()
+    })
+
+    it('should fetch one token for concurrent connector instances', async function () {
+      let tokenFetches = 0
+      const originalFetch = global.fetch
+      global.fetch = async (url) => {
+        if (String(url).includes('/oauth/token')) {
+          tokenFetches += 1
+          await new Promise(resolve => setTimeout(resolve, 40))
+          return {
+            ok: true,
+            json: async () => ({ access_token: 'shared-token', refresh_token: 'refresh-1', expires_in: 3600 })
+          }
+        }
+        throw new Error(`unexpected fetch ${url}`)
+      }
+
+      const a = createNlpConnector()
+      const b = createNlpConnector()
+      try {
+        await Promise.all([a._ensureSAToken(), b._ensureSAToken()])
+        assert.equal(tokenFetches, 1)
+        assert.equal(a.saAuthToken, 'shared-token')
+        assert.equal(b.saAuthToken, 'shared-token')
+      } finally {
+        global.fetch = originalFetch
+      }
+    })
+
+    it('should reuse a cached token instead of minting a second one', async function () {
+      let tokenFetches = 0
+      const originalFetch = global.fetch
+      global.fetch = async (url) => {
+        if (String(url).includes('/oauth/token')) {
+          tokenFetches += 1
+          return {
+            ok: true,
+            json: async () => ({ access_token: `token-${tokenFetches}`, refresh_token: `refresh-${tokenFetches}`, expires_in: 3600 })
+          }
+        }
+        throw new Error(`unexpected fetch ${url}`)
+      }
+
+      const a = createNlpConnector()
+      const b = createNlpConnector()
+      try {
+        await a._ensureSAToken()
+        await b._ensureSAToken()
+        assert.equal(tokenFetches, 1)
+        assert.equal(a.saAuthToken, 'token-1')
+        assert.equal(b.saAuthToken, 'token-1')
+      } finally {
+        global.fetch = originalFetch
+      }
+    })
+
+    it('should retry /send once after a 401 from a revoked token', async function () {
+      let latestToken = 'token-1'
+      let tokenFetches = 0
+      let sendAttempts = 0
+      const originalFetch = global.fetch
+      global.fetch = async (url, options) => {
+        if (String(url).includes('/oauth/token')) {
+          tokenFetches += 1
+          latestToken = `token-${tokenFetches}`
+          return {
+            ok: true,
+            json: async () => ({ access_token: latestToken, refresh_token: `refresh-${tokenFetches}`, expires_in: 3600 })
+          }
+        }
+        sendAttempts += 1
+        const token = (options.headers.Authorization || '').replace('Bearer ', '')
+        if (token !== latestToken) {
+          return {
+            ok: false,
+            status: 401,
+            statusText: '',
+            text: async () => JSON.stringify({ data: [], errors: [{ code: 401, message: 'Unauthorized' }] })
+          }
+        }
+        return {
+          ok: true,
+          json: async () => ({ data: '200001', errors: [] })
+        }
+      }
+
+      const connector = createNlpConnector()
+      connector.saAuthToken = 'stale-token'
+      connector.saTokenExpiresAt = Date.now() + 60000
+      try {
+        await connector.UserSays({ messageText: 'Geräteaustausch' })
+        assert.isAtLeast(tokenFetches, 1)
+        assert.equal(sendAttempts, 2)
+        assert.equal(connector.saAuthToken, latestToken)
+        assert.equal(connector.saCaseNumber, 200001)
+      } finally {
+        global.fetch = originalFetch
+      }
+    })
+  })
 })

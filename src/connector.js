@@ -5,7 +5,16 @@ const crypto = require('crypto')
 const Capabilities = require('./Capabilities')
 const _ = require('lodash')
 
+// Sprinklr allows only one live access token per API key. A new client_credentials
+// fetch invalidates every previous token for that key. Parallel NLP_TESTING cases
+// must share one cached token or they 401 each other on /send.
+const saTokenCache = new Map()
+
 class BotiumConnectorSprinkl {
+  static _resetSATokenCache () {
+    saTokenCache.clear()
+  }
+
   constructor ({ queueBotSays, caps }) {
     this.queueBotSays = queueBotSays
     this.caps = caps
@@ -63,6 +72,26 @@ class BotiumConnectorSprinkl {
 
   _getSAEnvironment () {
     return this.caps[Capabilities.SPRINKL_SA_ENVIRONMENT] || 'prod3'
+  }
+
+  _saTokenCacheKey () {
+    const environment = this.caps[Capabilities.SPRINKL_SA_ENVIRONMENT] || 'prod3'
+    const clientId = this.caps[Capabilities.SPRINKL_SA_CLIENT_ID] || ''
+    return `${environment}:${clientId}`
+  }
+
+  _applyCachedSAToken () {
+    const cached = saTokenCache.get(this._saTokenCacheKey())
+    if (!cached || !cached.accessToken) return false
+    this.saAuthToken = cached.accessToken
+    this.saRefreshToken = cached.refreshToken || null
+    this.saTokenExpiresAt = cached.expiresAt
+    return true
+  }
+
+  _cachedSATokenIsValid () {
+    const cached = saTokenCache.get(this._saTokenCacheKey())
+    return !!(cached && cached.accessToken && Date.now() < cached.expiresAt)
   }
 
   // ============================================================================
@@ -139,24 +168,108 @@ class BotiumConnectorSprinkl {
     // Expire 60 seconds early to avoid edge-case expiry mid-request
     this.saTokenExpiresAt = Date.now() + ((data.expires_in || 3600) - 60) * 1000
     const secondsUntilExpiry = Math.floor((this.saTokenExpiresAt - Date.now()) / 1000)
+    const key = this._saTokenCacheKey()
+    const existing = saTokenCache.get(key) || {}
+    saTokenCache.set(key, {
+      accessToken: this.saAuthToken,
+      refreshToken: this.saRefreshToken,
+      expiresAt: this.saTokenExpiresAt,
+      inFlight: existing.inFlight || null
+    })
     debug(`OAuth token stored, valid for ${secondsUntilExpiry}s`)
   }
 
-  async _ensureSAToken () {
-    const now = Date.now()
-    const hasToken = !!this.saAuthToken
-    const isExpired = hasToken && now >= this.saTokenExpiresAt
-    const secondsRemaining = hasToken && !isExpired ? Math.floor((this.saTokenExpiresAt - now) / 1000) : 0
+  async _ensureSAToken ({ invalidateToken = null } = {}) {
+    const key = this._saTokenCacheKey()
 
-    if (!this.saAuthToken || Date.now() >= this.saTokenExpiresAt) {
-      if (this.saRefreshToken && this.saAuthToken) {
-        await this._refreshSAToken()
-      } else {
-        await this._fetchSAToken()
+    const dropInvalidCachedToken = () => {
+      const cached = saTokenCache.get(key)
+      if (invalidateToken && cached && cached.accessToken === invalidateToken) {
+        cached.accessToken = null
+        cached.expiresAt = 0
+        saTokenCache.set(key, cached)
+        if (this.saAuthToken === invalidateToken) {
+          this.saAuthToken = null
+          this.saTokenExpiresAt = null
+          this.saRefreshToken = null
+        }
       }
-    } else {
-      debug(`OAuth token valid (${secondsRemaining}s remaining)`)
     }
+
+    // Retry until this instance has a usable shared token, or a fetch throws.
+    while (true) { // eslint-disable-line no-constant-condition
+      dropInvalidCachedToken()
+
+      if (!saTokenCache.get(key)?.accessToken &&
+          this.saAuthToken &&
+          this.saAuthToken !== invalidateToken &&
+          this.saTokenExpiresAt &&
+          Date.now() < this.saTokenExpiresAt) {
+        this._storeSAToken({
+          access_token: this.saAuthToken,
+          refresh_token: this.saRefreshToken,
+          expires_in: Math.max(61, Math.floor((this.saTokenExpiresAt - Date.now()) / 1000) + 60)
+        })
+      }
+
+      this._applyCachedSAToken()
+      if (this._cachedSATokenIsValid() && this.saAuthToken !== invalidateToken) {
+        const secondsRemaining = Math.floor((this.saTokenExpiresAt - Date.now()) / 1000)
+        debug(`OAuth token valid (${secondsRemaining}s remaining)`)
+        return
+      }
+
+      const cached = saTokenCache.get(key) || {}
+      if (cached.inFlight) {
+        debug('OAuth token fetch already in flight, waiting')
+        await cached.inFlight
+        continue
+      }
+
+      const fetchPromise = (async () => {
+        try {
+          this._applyCachedSAToken()
+          const useRefresh = !invalidateToken && this.saRefreshToken && this.saAuthToken
+          if (useRefresh) {
+            await this._refreshSAToken()
+          } else {
+            await this._fetchSAToken()
+          }
+        } finally {
+          const entry = saTokenCache.get(key)
+          if (entry && entry.inFlight === fetchPromise) {
+            entry.inFlight = null
+          }
+        }
+      })()
+
+      cached.inFlight = fetchPromise
+      saTokenCache.set(key, cached)
+      await fetchPromise
+      this._applyCachedSAToken()
+      return
+    }
+  }
+
+  async _postSourceAgnostic (url, body) {
+    await this._ensureSAToken()
+    const doFetch = async () => fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${this.saAuthToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify(body)
+    })
+
+    const tokenUsed = this.saAuthToken
+    let response = await doFetch()
+    if (response.status === 401) {
+      debug('SA send returned 401, refreshing shared OAuth token and retrying once')
+      await this._ensureSAToken({ invalidateToken: tokenUsed })
+      response = await doFetch()
+    }
+    return response
   }
 
   // NLP TESTING MODE - WEBHOOK PROCESSING
@@ -463,7 +576,7 @@ class BotiumConnectorSprinkl {
       }
 
       try {
-        await this._fetchSAToken()
+        await this._ensureSAToken()
       } catch (err) {
         throw new Error(`SA OAuth credential validation failed: ${err.message}`)
       }
@@ -703,8 +816,6 @@ class BotiumConnectorSprinkl {
     debug(`UserSays called ${util.inspect(msg)}`)
 
     if (this._isNlpTestingMode()) {
-      await this._ensureSAToken()
-
       const url = `https://api2.sprinklr.com/${this.saEnvironment}/api/v2/source-agnostic/${this.saAccountId}/send`
 
       const senderProfile = _.isString(this.caps[Capabilities.SPRINKL_SA_SENDER_PROFILE])
@@ -732,14 +843,7 @@ class BotiumConnectorSprinkl {
       debug(`Sending SA message: conversationId=${this.saConversationId}, messageId=${messageId}, text="${msg.messageText}"`)
 
       try {
-        const response = await fetch(url, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${this.saAuthToken}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify(body)
-        })
+        const response = await this._postSourceAgnostic(url, body)
 
         if (!response.ok) {
           const errorText = await response.text()
